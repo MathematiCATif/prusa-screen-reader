@@ -1,0 +1,96 @@
+diff --git a/Firmware/lcd.cpp b/Firmware/lcd.cpp
+index b0384b32..8508fe10 100644
+--- a/Firmware/lcd.cpp
++++ b/Firmware/lcd.cpp
+@@ -92,6 +92,49 @@ static void lcd_display(void);
+ static void lcd_print_custom(uint8_t c);
+ static void lcd_invalidate_custom_characters();
+ 
++// ===================================================================
++// A11Y shadow screen: mirror every character written to the 20x4 LCD
++// and send changed rows over USB serial as  "A11Y:L<row>:<20 chars>"
++// so a host program can read the screen aloud.
++// ===================================================================
++#define A11Y_COLS 20
++#define A11Y_ROWS 4
++#define A11Y_FLUSH_MS 150
++
++static char a11y_screen[A11Y_ROWS][A11Y_COLS];
++static char a11y_sent[A11Y_ROWS][A11Y_COLS];
++static unsigned long a11y_last_flush;
++
++static void a11y_clear()
++{
++	memset(a11y_screen, ' ', sizeof(a11y_screen));
++}
++
++// addr = HD44780 DDRAM address (row offsets 0x00, 0x40, 0x14, 0x54)
++static void a11y_put(uint8_t addr, uint8_t c)
++{
++	uint8_t row, col;
++	if (addr < 0x14)                       { row = 0; col = addr; }
++	else if (addr < 0x28)                  { row = 2; col = addr - 0x14; }
++	else if (addr >= 0x40 && addr < 0x54)  { row = 1; col = addr - 0x40; }
++	else if (addr >= 0x54 && addr < 0x68)  { row = 3; col = addr - 0x54; }
++	else return;
++	if (c < 0x20 || c > 0x7E) c = ' ';
++	a11y_screen[row][col] = (char)c;
++}
++
++static void a11y_flush()
++{
++	if (_millis() - a11y_last_flush < A11Y_FLUSH_MS) return;
++	a11y_last_flush = _millis();
++	for (uint8_t r = 0; r < A11Y_ROWS; r++) {
++		if (memcmp(a11y_screen[r], a11y_sent[r], A11Y_COLS) == 0) continue;
++		memcpy(a11y_sent[r], a11y_screen[r], A11Y_COLS);
++		printf_P(PSTR("A11Y:L%d:%.20s\n"), r, a11y_sent[r]);
++	}
++}
++// ===================== end A11Y shadow screen =======================
++
+ static void lcd_pulseEnable(void)
+ {
+ 	WRITE(LCD_PINS_ENABLE,HIGH);
+@@ -142,6 +185,7 @@ static void lcd_write(uint8_t value)
+ 	} else if ((value >= 0x80) && (value < (0x80 + CUSTOM_CHARACTERS_CNT))) {
+ 		lcd_print_custom(value);
+ 	} else {
++		a11y_put(lcd_ddram_address, value); // A11Y
+ 		lcd_send(value, HIGH);
+ 		lcd_ddram_address++; // no need for preventing ddram overflow
+ 	}
+@@ -205,6 +249,8 @@ void lcd_init(void)
+ #endif
+ 	lcd_displayfunction |= LCD_2LINE;
+ 	_delay_us(50000);
++	a11y_clear(); // A11Y
++	memset(a11y_sent, 0, sizeof(a11y_sent)); // A11Y
+ 	lcd_begin(1); //first time init
+ 	fdev_setup_stream(lcdout, lcd_putchar, NULL, _FDEV_SETUP_WRITE); //setup lcdout stream
+ }
+@@ -223,6 +269,7 @@ void lcd_refresh_noclear(void)
+ void lcd_clear(void)
+ {
+ 	lcd_command(LCD_CLEARDISPLAY, 1600);
++	a11y_clear(); // A11Y
+ 	lcd_currline = 0;
+ 	lcd_ddram_address = 0;
+ 	lcd_invalidate_custom_characters();
+@@ -536,6 +583,8 @@ void lcd_update(uint8_t lcdDrawUpdateOverride)
+ 	if (lcd_draw_update < lcdDrawUpdateOverride)
+ 		lcd_draw_update = lcdDrawUpdateOverride;
+ 
++	a11y_flush(); // A11Y
++
+ 	if (!lcd_update_enabled) return;
+ 
+ 	if (lcd_lcdupdate_func)
+@@ -681,6 +730,7 @@ createChar:
+ #endif // DEBUG_CUSTOM_CHARACTERS
+ 
+ sendChar:
++	a11y_put(lcd_ddram_address, pgm_read_byte(&Font[c - 0x80].alternate)); // A11Y
+ 	lcd_send(charToSend, HIGH);
+ 	lcd_ddram_address++; // no need for preventing ddram overflow
+ }
